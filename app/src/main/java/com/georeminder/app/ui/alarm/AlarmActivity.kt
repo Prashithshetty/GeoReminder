@@ -3,7 +3,6 @@ package com.georeminder.app.ui.alarm
 import android.app.AlarmManager
 import android.app.KeyguardManager
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
@@ -17,7 +16,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.view.WindowManager
-import com.georeminder.app.data.repository.ReminderRepository
+import com.georeminder.app.receiver.SnoozeReceiver
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -48,6 +47,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,6 +57,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -77,45 +78,41 @@ class AlarmActivity : ComponentActivity() {
         val radius = intent.getFloatExtra("EXTRA_RADIUS", 100f)
 
         startSoundAndVibrate()
-        (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.cancel(reminderId.hashCode() + 500)
+
+        val stop = { releaseAudio(); finish() }
 
         setContent {
+            LaunchedEffect(Unit) { delay(10 * 60_000L); stop() } // never ring forever if nobody is near the phone
             AlarmScreen(
                 title = title,
                 note = note,
                 location = location,
                 radius = radius,
-                onStop = {
-                    (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.cancel(reminderId.hashCode() + 500)
-                    releaseAudio()
-                    finish()
-                },
+                onStop = stop,
                 onSnooze = {
-                    (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.cancel(reminderId.hashCode() + 500)
                     if (reminderId.isNotEmpty()) {
-                        ReminderRepository.getInstance(this).markTriggered(reminderId, false)
+                        val am = getSystemService(AlarmManager::class.java)
+                        val at = SystemClock.elapsedRealtime() + 5 * 60_000L
+                        val pi = SnoozeReceiver.pendingIntent(this, reminderId)
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms())
+                            am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pi)
+                        else am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pi)
                     }
-                    val snoozeIntent = Intent(this, AlarmActivity::class.java).putExtras(intent)
-                    val pi = PendingIntent.getActivity(
-                        this,
-                        reminderId.hashCode() + 2000,
-                        snoozeIntent,
-                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                    )
-                    val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-                    val canExact = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) am.canScheduleExactAlarms() else true
-                    val triggerAt = SystemClock.elapsedRealtime() + 5 * 60 * 1000L
-                    if (canExact) {
-                        am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
-                    } else {
-                        am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
-                    }
-                    releaseAudio()
-                    finish()
+                    stop()
                 }
             )
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        cancelNotification() // old alarm's notification, before the intent is swapped
+        setIntent(intent)
+        recreate()
+    }
+
+    private fun cancelNotification() =
+        getSystemService(NotificationManager::class.java).cancel((intent.getStringExtra("EXTRA_REMINDER_ID") ?: "").hashCode() + 500)
 
     private fun wakeAndUnlock() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -135,62 +132,57 @@ class AlarmActivity : ComponentActivity() {
     }
 
     private fun startSoundAndVibrate() {
+        val custom = intent.getStringExtra("EXTRA_RINGTONE_URI")?.takeIf { it.isNotBlank() }
+        val default = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+        // a broken custom ringtone falls back to the default so the alarm is never silent
+        for (uri in listOfNotNull(custom?.let(Uri::parse), default)) {
+            val mp = MediaPlayer()
+            try {
+                mp.apply {
+                    setDataSource(applicationContext, uri)
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ALARM)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    isLooping = true
+                    prepare()
+                    start()
+                }
+                mediaPlayer = mp
+                break
+            } catch (e: Exception) {
+                mp.release()
+            }
+        }
+
+        // separate from audio so vibration survives a sound failure
         try {
-            val customRingtone = intent.getStringExtra("EXTRA_RINGTONE_URI")
-            val alertUri = if (!customRingtone.isNullOrBlank()) {
-                Uri.parse(customRingtone)
-            } else {
-                RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-            }
-
-            mediaPlayer = MediaPlayer().apply {
-                setDataSource(applicationContext, alertUri)
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ALARM)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build()
-                )
-                isLooping = true
-                prepare()
-                start()
-            }
-
             vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
-                vm.defaultVibrator
+                getSystemService(VibratorManager::class.java).defaultVibrator
             } else {
                 @Suppress("DEPRECATION")
                 getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
             }
-
-            val pattern = longArrayOf(0, 800, 400, 800)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vibrator?.vibrate(VibrationEffect.createWaveform(pattern, 0))
-            } else {
-                @Suppress("DEPRECATION")
-                vibrator?.vibrate(pattern, 0)
-            }
+            vibrator?.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 800, 400, 800), 0))
         } catch (e: Exception) {
             e.printStackTrace()
         }
     }
 
     private fun releaseAudio() {
-        try {
-            mediaPlayer?.stop()
-            mediaPlayer?.release()
-            mediaPlayer = null
-            vibrator?.cancel()
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
+        try { mediaPlayer?.stop() } catch (e: Exception) { e.printStackTrace() }
+        mediaPlayer?.release()
+        mediaPlayer = null
+        vibrator?.cancel()
     }
 
     override fun onDestroy() {
         super.onDestroy()
         releaseAudio()
+        if (isFinishing) cancelNotification() // keep it during rotation
     }
 }
 

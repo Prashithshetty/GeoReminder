@@ -22,22 +22,30 @@ import com.georeminder.app.data.model.ReminderItem
 import com.georeminder.app.data.model.TriggerType
 import com.georeminder.app.data.repository.ReminderRepository
 import com.georeminder.app.ui.alarm.AlarmActivity
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 class GeofenceLocationService : Service(), LocationListener {
 
     private lateinit var locationManager: LocationManager
     private lateinit var repository: ReminderRepository
+    private val scope = MainScope()
 
     override fun onCreate() {
         super.onCreate()
         locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         repository = ReminderRepository.getInstance(this)
-        if (hasLocationPermission(this)) {
+        if (!hasLocationPermission(this)) { stopSelf(); return }
+        try {
             startForeground(FOREGROUND_SERVICE_ID, buildForegroundNotification())
-            startLocationUpdates()
-        } else {
-            stopSelf()
+        } catch (e: Exception) {
+            // sticky restart from background: Android 12+/14+ refuse a location FGS without background location
+            stopSelf(); return
         }
+        isRunning = true
+        startLocationUpdates()
+        scope.launch { repository.reminders.collect { list -> if (list.none { it.isEnabled }) stopSelf() } }
     }
 
     private fun buildForegroundNotification(): Notification {
@@ -60,48 +68,32 @@ class GeofenceLocationService : Service(), LocationListener {
     }
 
     private fun startLocationUpdates() {
-        try {
-            if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 3000L, 5f, this)
-            }
-            if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 5000L, 10f, this)
-            }
-        } catch (e: SecurityException) {
-            e.printStackTrace()
+        for ((provider, ms, meters) in listOf(
+            Triple(LocationManager.GPS_PROVIDER, 3000L, 5f),
+            Triple(LocationManager.NETWORK_PROVIDER, 5000L, 10f))) {
+            if (provider !in locationManager.allProviders) continue
+            try { locationManager.requestLocationUpdates(provider, ms, meters, this) }
+            catch (e: SecurityException) { } // GPS needs FINE; coarse-only still gets network fixes
         }
     }
 
     override fun onLocationChanged(location: Location) {
         for (reminder in repository.reminders.value.filter { it.isEnabled }) {
-            val distanceMeters = reminder.distanceMetersTo(location.latitude, location.longitude)
-            if (distanceMeters <= reminder.radiusMeters) {
-                if (!reminder.isTriggered) {
-                    dispatchTrigger(this, reminder, distanceMeters)
-                    repository.markTriggered(reminder.id, true)
-                }
-            } else if (reminder.isTriggered) {
-                // Hysteresis buffer prevents alarm flutter from indoor GPS jitter
-                if (distanceMeters > reminder.radiusMeters * 1.25f + 30f) {
-                    repository.markTriggered(reminder.id, false)
-                }
+            val distance = reminder.distanceMetersTo(location.latitude, location.longitude)
+            when (reminder.evaluate(distance, location.accuracy)) {
+                true -> { dispatchTrigger(this, reminder, distance); repository.markTriggered(reminder.id, true) }
+                false -> repository.markTriggered(reminder.id, false)
+                null -> Unit
             }
         }
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_SIMULATE_TRIGGER) {
-            val reminderId = intent.getStringExtra("EXTRA_SIMULATE_ID")
-            val rem = repository.reminders.value.find { it.id == reminderId }
-            if (rem != null) {
-                dispatchTrigger(this, rem, 0f)
-            }
-        }
-        return START_STICKY
-    }
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 
     override fun onDestroy() {
         super.onDestroy()
+        scope.cancel()
+        isRunning = false
         locationManager.removeUpdates(this)
     }
 
@@ -116,7 +108,13 @@ class GeofenceLocationService : Service(), LocationListener {
 
     companion object {
         const val FOREGROUND_SERVICE_ID = 9001
-        const val ACTION_SIMULATE_TRIGGER = "com.georeminder.app.SIMULATE_TRIGGER"
+
+        @Volatile
+        var isRunning = false
+            private set
+
+        fun hasBackgroundLocation(context: Context) = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
 
         fun hasLocationPermission(context: Context): Boolean =
             ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
@@ -124,12 +122,8 @@ class GeofenceLocationService : Service(), LocationListener {
 
         fun start(context: Context) {
             if (!hasLocationPermission(context)) return
-            val intent = Intent(context, GeofenceLocationService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            if (ReminderRepository.getInstance(context).reminders.value.none { it.isEnabled }) return
+            context.startForegroundService(Intent(context, GeofenceLocationService::class.java))
         }
 
         fun simulateTrigger(context: Context, reminderId: String) {
@@ -202,7 +196,8 @@ class GeofenceLocationService : Service(), LocationListener {
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setCategory(NotificationCompat.CATEGORY_ALARM)
                 .setFullScreenIntent(fullScreenPendingIntent, true)
-                .setAutoCancel(true)
+                .setContentIntent(fullScreenPendingIntent)
+                .setOngoing(true)
                 .build()
 
             val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager

@@ -7,8 +7,10 @@ import com.georeminder.app.service.GeofenceLocationService
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
-            GeofenceLocationService.start(context)
+        val a = intent.action
+        if (a == Intent.ACTION_BOOT_COMPLETED || a == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            // Android 14+ crashes a background-started location FGS without "Allow all the time"
+            if (GeofenceLocationService.hasBackgroundLocation(context)) GeofenceLocationService.start(context)
         }
     }
 }

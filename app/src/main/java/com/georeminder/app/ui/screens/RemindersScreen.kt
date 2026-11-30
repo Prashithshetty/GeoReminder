@@ -107,7 +107,7 @@ fun RemindersScreen(
                     ReminderCard(
                         reminder = reminder,
                         onToggle = { enabled ->
-                            repository.toggleReminder(reminder.id, enabled)
+                            repository.toggleReminder(reminder.id, enabled); if (enabled) GeofenceLocationService.start(context)
                         },
                         onDelete = {
                             repository.removeReminder(reminder.id)

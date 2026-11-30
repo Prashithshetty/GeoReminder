@@ -17,7 +17,8 @@ class GeoReminderApplication : Application() {
         // 1. Configure OpenStreetMap (osmdroid)
         val osmConfig = Configuration.getInstance()
         osmConfig.userAgentValue = "GeoReminder-App/1.0 (Android osmdroid; $packageName)"
-        val basePath = File(cacheDir, "osmdroid")
+        val basePath = File(filesDir, "osmdroid") // cacheDir gets purged when storage is low
+        File(cacheDir, "osmdroid").deleteRecursively() // v1.0.0 stored unreadable loose tiles here
         val tilePath = File(basePath, "tiles")
         osmConfig.osmdroidBasePath = basePath
         osmConfig.osmdroidTileCache = tilePath

@@ -8,7 +8,7 @@ I built this because most geofence reminder apps either depend on Google Play Se
 
 - **Offline maps**: Uses OpenStreetMap tiles. You can select an area on the map and pre-download tiles up to zoom level 16 for offline trips.
 - **Notification or loud alarm**: Choose between a normal heads-up notification or a full-screen alarm (uses the alarm audio stream, wakes the screen, and bypasses silent mode).
-- **Custom trigger radius**: 50m to 5km slider with real-time visual circle on the map.
+- **Custom trigger radius**: 50 m to 2.5 km slider with real-time visual circle on the map.
 - **Jitter protection**: Includes a hysteresis buffer (~25% + 30m) so walking along the edge of a zone won't re-trigger the alarm repeatedly.
 - **Battery-friendly foreground service**: Runs a persistent foreground service with low-frequency GPS polling while moving and stops waking when reminders are disarmed.
 - **No accounts, no telemetry**: Reminders and downloaded tiles are stored locally in app storage.
@@ -28,7 +28,7 @@ Get the latest signed APK from the [Releases](https://github.com/Prashithshetty/
 Android is strict about background location. For GeoReminder to reliably ring when you arrive somewhere:
 
 1. **Location ("Allow all the time")**: Needed so the foreground service can check your distance to saved pins when the screen is off or another app is open.
-2. **Alarms & Reminders**: Needed on Android 12+ (`SCHEDULE_EXACT_ALARM`) so snooze timers and alarm triggers fire at the exact second.
+2. **Alarms & Reminders**: Snooze timers fire exactly via `USE_EXACT_ALARM` on Android 13+ (`SCHEDULE_EXACT_ALARM` on Android 12).
 3. **Battery Optimization**: Open the in-app "Engine" tab and disable battery optimization for GeoReminder. Aggressive OEM task killers (MIUI, OneUI, ColorOS) will otherwise kill the service after 15 minutes of screen-off time.
 
 ## Build
@@ -62,7 +62,7 @@ If no keystore variables are provided, the release build automatically falls bac
 
 - **UI**: Jetpack Compose, Material 3
 - **Map engine**: osmdroid 6.1.18
-- **Background**: Android Foreground Service + AlarmManager + WakeLock
+- **Background**: Android Foreground Service + AlarmManager
 - **Architecture**: Single-activity, unidirectional state flow, coroutines
 
 ## License

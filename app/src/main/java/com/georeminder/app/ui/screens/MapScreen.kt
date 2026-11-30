@@ -9,6 +9,7 @@ import android.location.LocationManager
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
@@ -72,6 +73,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.georeminder.app.data.model.ReminderItem
 import com.georeminder.app.data.model.TriggerType
 import com.georeminder.app.data.repository.ReminderRepository
+import com.georeminder.app.lastKnownLocation
+import com.georeminder.app.service.GeofenceLocationService
 import com.georeminder.app.ui.theme.AccentTeal
 import com.georeminder.app.ui.theme.BorderSubtle
 import com.georeminder.app.ui.theme.PrimaryCharcoal
@@ -105,9 +108,7 @@ fun MapScreen(
     var pinnedLng by remember { mutableStateOf(initialLng) }
     var radiusMeters by remember { mutableFloatStateOf(200f) }
     var reminderTitle by remember { mutableStateOf("") }
-    var locationName by remember(initialLat, initialLng) {
-        mutableStateOf(String.format(Locale.US, "Location (%.4f, %.4f)", initialLat, initialLng))
-    }
+    var locationName by remember { mutableStateOf(String.format(Locale.US, "Location (%.4f, %.4f)", initialLat, initialLng)) }
     var selectedTriggerType by remember { mutableStateOf(TriggerType.ALARM) }
     var selectedRingtoneUri by remember { mutableStateOf("") }
     var selectedRingtoneTitle by remember { mutableStateOf("Default Alarm") }
@@ -389,6 +390,7 @@ fun MapScreen(
                             isEnabled = true
                         )
                         repository.addReminder(item)
+                        GeofenceLocationService.start(context)
                         reminderTitle = ""
                         scope.launch {
                             scaffoldState.bottomSheetState.partialExpand()
@@ -490,7 +492,7 @@ fun MapScreen(
                                     mapViewRef?.let {
                                         it.controller.animateTo(GeoPoint(pinnedLat, pinnedLng))
                                     }
-                                }
+                                } else Toast.makeText(context, "No result. Tap the map to place the pin.", Toast.LENGTH_SHORT).show()
                             }
                         }
                     }
@@ -504,15 +506,13 @@ fun MapScreen(
                 ),
                 modifier = Modifier
                     .weight(1f)
-                    .height(48.dp)
             )
 
             IconButton(
                 onClick = {
                     try {
                         val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
-                        val loc = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-                            ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+                        val loc = lastKnownLocation(context)
                         if (loc != null) {
                             pinnedLat = loc.latitude
                             pinnedLng = loc.longitude
@@ -535,7 +535,7 @@ fun MapScreen(
                     } catch (_: SecurityException) {}
                 },
                 modifier = Modifier
-                    .size(48.dp)
+                    .size(56.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(SurfaceWhite)
                     .border(1.dp, BorderSubtle, RoundedCornerShape(8.dp))

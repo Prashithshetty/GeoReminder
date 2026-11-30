@@ -3,17 +3,19 @@ package com.georeminder.app.data.repository
 import android.content.Context
 import android.content.SharedPreferences
 import com.georeminder.app.data.model.OfflineRegion
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
 import org.json.JSONObject
-import org.osmdroid.config.Configuration
-import java.io.File
+import org.osmdroid.tileprovider.modules.SqlTileWriter
+import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+import org.osmdroid.util.MapTileIndex
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
@@ -28,16 +30,14 @@ import kotlin.math.tan
 class OfflineMapRepository(private val context: Context) {
 
     private val prefs: SharedPreferences = context.getSharedPreferences("geo_offline_prefs", Context.MODE_PRIVATE)
-    private val ioScope = CoroutineScope(Dispatchers.IO.limitedParallelism(1))
+    // created lazily so the tile cache path is already set by Application.onCreate
+    private val tileWriter by lazy { SqlTileWriter() }
     private val _regions = MutableStateFlow<List<OfflineRegion>>(emptyList())
     val regions: StateFlow<List<OfflineRegion>> = _regions.asStateFlow()
 
     init {
-        if (!prefs.contains("regions_key")) {
-            initSampleRegions()
-        } else {
-            loadRegions()
-        }
+        loadRegions()
+        _regions.value = _regions.value.filterNot { it.id == "reg-1" || it.id == "reg-2" } // v1.0.0 demo seed
     }
 
     private fun loadRegions() {
@@ -66,59 +66,49 @@ class OfflineMapRepository(private val context: Context) {
     }
 
     private fun persist() {
-        val snapshot = _regions.value
-        ioScope.launch {
-            try {
-                val array = JSONArray()
-                for (reg in snapshot) {
-                    val obj = JSONObject().apply {
-                        put("id", reg.id)
-                        put("name", reg.name)
-                        put("minZoom", reg.minZoom)
-                        put("maxZoom", reg.maxZoom)
-                        put("tileCount", reg.tileCount)
-                        put("sizeMb", reg.sizeMb)
-                        put("downloadedAt", reg.downloadedAt)
-                    }
-                    array.put(obj)
-                }
-                prefs.edit().putString("regions_key", array.toString()).apply()
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
+        val array = JSONArray()
+        for (reg in _regions.value) {
+            array.put(JSONObject().apply {
+                put("id", reg.id)
+                put("name", reg.name)
+                put("minZoom", reg.minZoom)
+                put("maxZoom", reg.maxZoom)
+                put("tileCount", reg.tileCount)
+                put("sizeMb", reg.sizeMb)
+                put("downloadedAt", reg.downloadedAt)
+            })
         }
+        prefs.edit().putString("regions_key", array.toString()).apply()
     }
 
     fun addRegion(region: OfflineRegion) {
-        val list = _regions.value.toMutableList()
-        list.add(0, region)
-        _regions.value = list
-        persist()
-    }
-
-    fun deleteRegion(id: String) {
-        _regions.value = _regions.value.filter { it.id != id }
-        if (_regions.value.isEmpty()) {
-            clearDiskTiles()
+        synchronized(this) {
+            _regions.update { listOf(region) + it }
+            persist()
         }
-        persist()
     }
 
-    fun clearDiskTiles() {
-        try {
-            val cacheRoot = Configuration.getInstance().osmdroidTileCache ?: File(context.cacheDir, "osmdroid/tiles")
-            cacheRoot.deleteRecursively()
-        } catch (e: Exception) {
-            e.printStackTrace()
+    // Removes the list entry only; tiles stay in the shared cache
+    fun deleteRegion(id: String) {
+        synchronized(this) {
+            _regions.update { list -> list.filter { it.id != id } }
+            persist()
         }
     }
 
     fun clearCache() {
-        clearDiskTiles()
-        _regions.value = emptyList()
-        persist()
+        tileWriter.purgeCache()
+        synchronized(this) {
+            _regions.value = emptyList()
+            persist()
+        }
     }
 
+    fun cachedTileCount(): Long = tileWriter.getRowCount(TileSourceFactory.MAPNIK.name())
+
+    fun cacheFileMb(): Double = tileWriter.size / 1_048_576.0
+
+    // shortcut: MAPNIK is FLAG_NO_BULK (OSM tile policy); move to a tile server that allows offline use before wider distribution
     suspend fun downloadRegionTiles(
         name: String,
         centerLat: Double = 40.7829,
@@ -127,8 +117,7 @@ class OfflineMapRepository(private val context: Context) {
         maxZoom: Int = 16,
         onProgress: (Float, String) -> Unit
     ): OfflineRegion = withContext(Dispatchers.IO) {
-        val cacheRoot = Configuration.getInstance().osmdroidTileCache ?: File(context.cacheDir, "osmdroid/tiles")
-        val coords = mutableListOf<Triple<Int, Int, Int>>()
+        val coords = buildList {
         for (z in minZoom..maxZoom) {
             val n = 1 shl z
             val cx = floor((centerLng + 180.0) / 360.0 * n).toInt()
@@ -138,74 +127,52 @@ class OfflineMapRepository(private val context: Context) {
             val span = (z - 11).coerceIn(1, 4)
             for (dx in -span..span) {
                 for (dy in -span..span) {
-                    coords.add(Triple(z, (cx + dx).coerceIn(0, n - 1), (cy + dy).coerceIn(0, n - 1)))
+                    add(Triple(z, (cx + dx).coerceIn(0, n - 1), (cy + dy).coerceIn(0, n - 1)))
                 }
             }
         }
+        }.distinct()
 
         var downloadedBytes = 0L
+        var saved = 0
+        var lastError = ""
         coords.forEachIndexed { idx, (z, x, y) ->
+            ensureActive() // stop when the Offline tab leaves composition
             onProgress((idx + 1).toFloat() / coords.size, "Caching zoom level $z (${idx + 1}/${coords.size})...")
-            val tileFile = File(cacheRoot, "Mapnik/$z/$x/$y.png.tile")
-            if (!tileFile.exists()) {
-                try {
-                    tileFile.parentFile?.mkdirs()
-                    val conn = (URL("https://tile.openstreetmap.org/$z/$x/$y.png").openConnection() as HttpURLConnection).apply {
-                        setRequestProperty("User-Agent", "GeoReminder-App/1.0 (Android osmdroid; ${context.packageName})")
-                        connectTimeout = 4000
-                        readTimeout = 4000
-                    }
-                    if (conn.responseCode == 200) {
-                        val bytes = conn.inputStream.use { it.readBytes() }
-                        tileFile.writeBytes(bytes)
-                        downloadedBytes += bytes.size
-                    }
-                    conn.disconnect()
-                } catch (_: Exception) {
-                    // Offline or timeout during tile fetch: keep going for remaining tiles
+            val index = MapTileIndex.getTileIndex(z, x, y)
+            if (tileWriter.exists(TileSourceFactory.MAPNIK, index)) { saved++; return@forEachIndexed }
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL("https://tile.openstreetmap.org/$z/$x/$y.png").openConnection() as HttpURLConnection).apply {
+                    setRequestProperty("User-Agent", "GeoReminder-App/1.0 (Android osmdroid; ${context.packageName})")
+                    connectTimeout = 4000
+                    readTimeout = 4000
                 }
-            } else {
-                downloadedBytes += tileFile.length()
+                if (conn.responseCode == 200) {
+                    val bytes = conn.inputStream.use { it.readBytes() }
+                    tileWriter.saveFile(TileSourceFactory.MAPNIK, index, bytes.inputStream(), null) // returns false even on success in 6.1.18
+                    if (tileWriter.exists(TileSourceFactory.MAPNIK, index)) { saved++; downloadedBytes += bytes.size }
+                } else lastError = "HTTP ${conn.responseCode}"
+            } catch (e: IOException) {
+                lastError = e.message ?: "network error"
+            } finally {
+                conn?.disconnect()
             }
         }
+        if (saved == 0) throw IOException("No tiles saved ($lastError)")
 
-        val sizeMb = ((if (downloadedBytes > 0) downloadedBytes else coords.size * 18432L) / (1024.0 * 1024.0))
-            .coerceAtLeast(0.1)
+        val sizeMb = downloadedBytes / (1024.0 * 1024.0)
         val region = OfflineRegion(
             id = "reg-${System.currentTimeMillis()}",
             name = name.ifBlank { "Custom Offline Sector" },
             minZoom = minZoom,
             maxZoom = maxZoom,
-            tileCount = coords.size,
+            tileCount = saved,
             sizeMb = String.format(Locale.US, "%.1f", sizeMb).toDouble(),
             downloadedAt = SimpleDateFormat("MMM dd, yyyy", Locale.getDefault()).format(Date())
         )
         addRegion(region)
         region
-    }
-
-    private fun initSampleRegions() {
-        _regions.value = listOf(
-            OfflineRegion(
-                id = "reg-1",
-                name = "Downtown Manhattan (Core)",
-                minZoom = 12,
-                maxZoom = 16,
-                tileCount = 1420,
-                sizeMb = 24.8,
-                downloadedAt = "Oct 28, 2026"
-            ),
-            OfflineRegion(
-                id = "reg-2",
-                name = "Central Park & Midtown",
-                minZoom = 13,
-                maxZoom = 16,
-                tileCount = 890,
-                sizeMb = 15.6,
-                downloadedAt = "Oct 29, 2026"
-            )
-        )
-        persist()
     }
 
     companion object {

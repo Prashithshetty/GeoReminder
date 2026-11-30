@@ -3,6 +3,7 @@ package com.georeminder.app
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.location.Location
 import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
@@ -32,7 +33,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
@@ -53,13 +54,15 @@ class MainActivity : ComponentActivity() {
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { permissions ->
-        val fineLocationGranted = permissions[Manifest.permission.ACCESS_FINE_LOCATION] ?: false
-        if (fineLocationGranted) {
+    ) {
+        if (GeofenceLocationService.hasLocationPermission(this)) {
             GeofenceLocationService.start(this)
             requestBackgroundLocationIfNeeded()
         }
     }
+
+    // separate launcher: reusing the shared one would loop forever after a denial
+    private val backgroundLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -102,17 +105,25 @@ class MainActivity : ComponentActivity() {
                 ) != PackageManager.PERMISSION_GRANTED
             ) {
                 // Request background location separately as per Android 10+ guidelines
-                permissionLauncher.launch(arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION))
+                backgroundLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
             }
         }
     }
 }
 
-enum class NavigationTab(val title: String) {
-    MAP("Map"),
-    REMINDERS("Reminders"),
-    OFFLINE("Offline"),
-    ENGINE("Engine")
+enum class NavigationTab(val title: String, val icon: ImageVector) {
+    MAP("Map", Icons.Default.Map),
+    REMINDERS("Reminders", Icons.Default.Notifications),
+    OFFLINE("Offline", Icons.Default.Download),
+    ENGINE("Engine", Icons.Default.Settings)
+}
+
+internal fun lastKnownLocation(context: Context): Location? {
+    val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+    return try {
+        lm?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+            ?: lm?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+    } catch (_: SecurityException) { null }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -120,22 +131,9 @@ enum class NavigationTab(val title: String) {
 fun MainAppScreen() {
     val context = LocalContext.current
     var selectedTab by remember { mutableStateOf(NavigationTab.MAP) }
-    var activeLat by remember {
-        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-        val loc = try {
-            lm?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-                ?: lm?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-        } catch (_: SecurityException) { null }
-        mutableStateOf(loc?.latitude ?: 40.7829)
-    }
-    var activeLng by remember {
-        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-        val loc = try {
-            lm?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-                ?: lm?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-        } catch (_: SecurityException) { null }
-        mutableStateOf(loc?.longitude ?: -73.9654)
-    }
+    val lastFix = remember { lastKnownLocation(context) }
+    var activeLat by remember { mutableStateOf(lastFix?.latitude ?: 40.7829) }
+    var activeLng by remember { mutableStateOf(lastFix?.longitude ?: -73.9654) }
 
     Scaffold(
         topBar = {
@@ -157,61 +155,22 @@ fun MainAppScreen() {
             NavigationBar(
                 containerColor = SurfaceWhite
             ) {
-                NavigationBarItem(
-                    selected = selectedTab == NavigationTab.MAP,
-                    onClick = { selectedTab = NavigationTab.MAP },
-                    icon = { Icon(Icons.Default.Map, contentDescription = "Map") },
-                    label = { Text("Map") },
-                    colors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = AccentTeal,
-                        selectedTextColor = AccentTeal,
-                        unselectedIconColor = TextMuted,
-                        unselectedTextColor = TextMuted,
-                        indicatorColor = GroundLight
-                    )
+                val navColors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = AccentTeal,
+                    selectedTextColor = AccentTeal,
+                    unselectedIconColor = TextMuted,
+                    unselectedTextColor = TextMuted,
+                    indicatorColor = GroundLight
                 )
-
-                NavigationBarItem(
-                    selected = selectedTab == NavigationTab.REMINDERS,
-                    onClick = { selectedTab = NavigationTab.REMINDERS },
-                    icon = { Icon(Icons.Default.Notifications, contentDescription = "Reminders") },
-                    label = { Text("Reminders") },
-                    colors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = AccentTeal,
-                        selectedTextColor = AccentTeal,
-                        unselectedIconColor = TextMuted,
-                        unselectedTextColor = TextMuted,
-                        indicatorColor = GroundLight
+                NavigationTab.entries.forEach { tab ->
+                    NavigationBarItem(
+                        selected = selectedTab == tab,
+                        onClick = { selectedTab = tab },
+                        icon = { Icon(tab.icon, contentDescription = tab.title) },
+                        label = { Text(tab.title) },
+                        colors = navColors
                     )
-                )
-
-                NavigationBarItem(
-                    selected = selectedTab == NavigationTab.OFFLINE,
-                    onClick = { selectedTab = NavigationTab.OFFLINE },
-                    icon = { Icon(Icons.Default.Download, contentDescription = "Offline") },
-                    label = { Text("Offline") },
-                    colors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = AccentTeal,
-                        selectedTextColor = AccentTeal,
-                        unselectedIconColor = TextMuted,
-                        unselectedTextColor = TextMuted,
-                        indicatorColor = GroundLight
-                    )
-                )
-
-                NavigationBarItem(
-                    selected = selectedTab == NavigationTab.ENGINE,
-                    onClick = { selectedTab = NavigationTab.ENGINE },
-                    icon = { Icon(Icons.Default.Settings, contentDescription = "Engine") },
-                    label = { Text("Engine") },
-                    colors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = AccentTeal,
-                        selectedTextColor = AccentTeal,
-                        unselectedIconColor = TextMuted,
-                        unselectedTextColor = TextMuted,
-                        indicatorColor = GroundLight
-                    )
-                )
+                }
             }
         }
     ) { paddingValues ->

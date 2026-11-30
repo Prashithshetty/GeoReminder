@@ -20,7 +20,6 @@ data class ReminderItem(
     val radiusMeters: Float,
     val triggerType: TriggerType,
     val isEnabled: Boolean = true,
-    val triggerOnEnter: Boolean = true,
     val isTriggered: Boolean = false,
     val ringtoneUri: String = "",
     val createdAt: Long = System.currentTimeMillis()
@@ -38,4 +37,15 @@ data class ReminderItem(
 
     fun isInsideRadius(lat: Double, lng: Double): Boolean =
         distanceMetersTo(lat, lng) <= radiusMeters
+
+    // Hysteresis: must walk this far out before re-arming (indoor GPS jitter)
+    val exitRadiusMeters: Float get() = radiusMeters * 1.25f + 30f
+
+    /** true = fire now, false = re-arm, null = no change. */
+    fun evaluate(distanceMeters: Float, accuracyMeters: Float): Boolean? = when {
+        accuracyMeters > radiusMeters -> null // fix too vague to judge this circle
+        distanceMeters <= radiusMeters -> if (isTriggered) null else true
+        isTriggered && distanceMeters > exitRadiusMeters -> false
+        else -> null
+    }
 }

@@ -52,7 +52,7 @@ import com.georeminder.app.ui.theme.RaisedGrey
 import com.georeminder.app.ui.theme.StatusNegative
 import com.georeminder.app.ui.theme.SurfaceWhite
 import com.georeminder.app.ui.theme.TextMuted
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -73,8 +73,7 @@ fun OfflineScreen(
 
     val coroutineScope = rememberCoroutineScope()
 
-    val totalTiles = regions.sumOf { it.tileCount }
-    val totalMb = regions.sumOf { it.sizeMb }
+    val (totalTiles, totalMb) = remember(regions) { repository.cachedTileCount() to repository.cacheFileMb() }
 
     Column(
         modifier = Modifier
@@ -116,7 +115,7 @@ fun OfflineScreen(
                 )
             }
             Column {
-                Text("Storage Used", fontSize = 12.sp, color = TextMuted)
+                Text("Cache file", fontSize = 12.sp, color = TextMuted)
                 Text(
                     text = String.format(Locale.US, "%.1f MB", totalMb),
                     fontSize = 22.sp,
@@ -162,7 +161,7 @@ fun OfflineScreen(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text("Zoom Levels: 12 – 16", fontSize = 12.sp, color = TextMuted)
-                Text("~175 tiles (~3.5 MB)", fontSize = 12.sp, color = TextMuted)
+                Text("Up to 245 tiles around map center", fontSize = 12.sp, color = TextMuted)
             }
 
             if (isDownloading) {
@@ -192,6 +191,10 @@ fun OfflineScreen(
                 }
             }
 
+            if (!isDownloading && statusText.isNotEmpty()) {
+                Text(statusText, fontSize = 11.sp, color = TextMuted)
+            }
+
             Button(
                 onClick = {
                     if (isDownloading) return@Button
@@ -200,18 +203,25 @@ fun OfflineScreen(
                     statusText = "Downloading OSM tiles..."
 
                     coroutineScope.launch {
-                        repository.downloadRegionTiles(
-                            name = regionName,
-                            centerLat = centerLat,
-                            centerLng = centerLng,
-                            onProgress = { progress, status ->
-                                downloadProgress = progress
-                                statusText = status
-                            }
-                        )
-                        regionName = ""
-                        isDownloading = false
-                        statusText = "Download Complete"
+                        statusText = try {
+                            val region = repository.downloadRegionTiles(
+                                name = regionName,
+                                centerLat = centerLat,
+                                centerLng = centerLng,
+                                onProgress = { progress, status ->
+                                    downloadProgress = progress
+                                    statusText = status
+                                }
+                            )
+                            regionName = ""
+                            "Saved ${region.tileCount} tiles"
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            "Download failed: ${e.message}"
+                        } finally {
+                            isDownloading = false
+                        }
                     }
                 },
                 enabled = !isDownloading,
@@ -257,6 +267,8 @@ fun OfflineScreen(
                 )
             }
         }
+
+        Text("Removing a region keeps its tiles. Clear Cache deletes all tiles.", fontSize = 11.sp, color = TextMuted)
 
         LazyColumn(
             verticalArrangement = Arrangement.spacedBy(8.dp)

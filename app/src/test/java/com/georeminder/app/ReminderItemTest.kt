@@ -4,6 +4,7 @@ import com.georeminder.app.data.model.ReminderItem
 import com.georeminder.app.data.model.TriggerType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -42,28 +43,17 @@ class ReminderItemTest {
     }
 
     @Test
-    fun hysteresisBufferPreventsJitterReTrigger() {
-        val exitThreshold = nyplReminder.radiusMeters * 1.25f + 30f
-        assertEquals(217.5f, exitThreshold, 0.1f)
-        // At 160m (just outside 150m radius), it is still within hysteresis buffer (< 217.5m)
-        val distJustOutside = 160f
-        assertTrue(distJustOutside > nyplReminder.radiusMeters)
-        assertTrue(distJustOutside < exitThreshold)
+    fun evaluateFiresOnEntryAndRearmsOnlyBeyondExitRadius() {
+        assertEquals(217.5f, nyplReminder.exitRadiusMeters, 0.01f)
+        assertEquals(true, nyplReminder.evaluate(100f, 10f))
+        val triggered = nyplReminder.copy(isTriggered = true)
+        assertNull(triggered.evaluate(100f, 10f))
+        assertNull(triggered.evaluate(200f, 10f)) // inside the buffer
+        assertEquals(false, triggered.evaluate(220f, 10f)) // re-arms
     }
 
     @Test
-    fun reminderStateFilteringAndToggling() {
-        val list = listOf(
-            nyplReminder.copy(id = "1", isEnabled = true),
-            nyplReminder.copy(id = "2", isEnabled = false),
-            nyplReminder.copy(id = "3", isEnabled = true)
-        )
-        val armed = list.filter { it.isEnabled }
-        assertEquals(2, armed.size)
-
-        // Toggle #1 off
-        val updated = list.map { if (it.id == "1") it.copy(isEnabled = false) else it }
-        assertEquals(1, updated.count { it.isEnabled })
-        assertFalse(updated.first { it.id == "1" }.isEnabled)
+    fun evaluateIgnoresFixesTooVagueForTheCircle() {
+        assertNull(nyplReminder.evaluate(100f, 500f))
     }
 }
